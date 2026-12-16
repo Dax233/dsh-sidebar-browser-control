@@ -466,15 +466,16 @@ test("0.2.0 host dispatch: toCommand builds and validates every new action", () 
   });
   assert.throws(() => toCommand("setContent", { html: "<p>x</p>", baseUrl: "file:///etc/passwd" }), /http/);
   assert.throws(() => toCommand("setContent", { html: "x".repeat(2 * 1024 * 1024 + 1) }), /limit/);
-  assert.deepEqual(toCommand("preview", { dir: "C:\\site", file: "index.html", port: 5000 }), {
+  const previewDir = join(tmpdir(), "site");
+  assert.deepEqual(toCommand("preview", { dir: previewDir, file: "index.html", port: 5000 }), {
     type: "preview",
-    dir: "C:\\site",
+    dir: previewDir,
     file: "index.html",
     port: 5000,
   });
   assert.throws(() => toCommand("preview", { dir: "" }), /dir/);
   assert.throws(() => toCommand("preview", { dir: "relative\\site" }), /absolute/);
-  assert.throws(() => toCommand("preview", { dir: "C:\\site", port: 70000 }), /port/);
+  assert.throws(() => toCommand("preview", { dir: previewDir, port: 70000 }), /port/);
   assert.deepEqual(toCommand("close", {}), { type: "close" });
 });
 

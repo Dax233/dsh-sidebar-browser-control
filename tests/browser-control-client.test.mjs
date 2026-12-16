@@ -239,6 +239,7 @@ function makeController(options = {}) {
     ...(options.decodeTimeoutMs !== undefined ? { decodeTimeoutMs: options.decodeTimeoutMs } : {}),
     ...(options.fullPageBudgetMs !== undefined ? { fullPageBudgetMs: options.fullPageBudgetMs } : {}),
     ...(options.viewportSettleMs !== undefined ? { viewportSettleMs: options.viewportSettleMs } : {}),
+    ...(options.uiGlowMs !== undefined ? { uiGlowMs: options.uiGlowMs } : {}),
     ensurePanel: () => {
       ensurePanelCalls += 1;
       return undefined;
@@ -246,6 +247,34 @@ function makeController(options = {}) {
   });
   return { loaded, controller, ensurePanelCalls: () => ensurePanelCalls };
 }
+
+test("user takeover pauses browser automation and is reported in status", async () => {
+  const { controller } = makeController({ uiGlowMs: 0 });
+  let notifications = 0;
+  const unsubscribe = controller.subscribeUi(() => {
+    notifications += 1;
+  });
+  controller.beginAgentCommand();
+  assert.equal(controller.getUiState().agentActive, true);
+  assert.equal(controller.getUiState().userTakeover, false);
+  controller.takeOverForUser();
+  assert.equal(controller.getUiState().agentActive, false);
+  assert.equal(controller.getUiState().userTakeover, true);
+  const blocked = await controller.handle({ type: "snapshot" });
+  assert.equal(blocked.ok, false);
+  assert.match(blocked.error, /用户已接管操作/);
+  const status = await controller.handle({ type: "status" });
+  assert.equal(status.ok, true);
+  assert.equal(status.userTakeover, true);
+  controller.returnControlToAgent();
+  assert.equal(controller.getUiState().userTakeover, false);
+  assert.equal(controller.getUiState().agentActive, true);
+  controller.endAgentCommand();
+  assert.equal(controller.getUiState().agentActive, false);
+  assert.equal(controller.getUiState().userTakeover, false);
+  assert.ok(notifications >= 4, "the sidebar receives each state transition");
+  unsubscribe();
+});
 
 /** Mount a mocked controller into a sized panel container and finish dom-ready. */
 async function mountController(options = {}) {
@@ -308,6 +337,7 @@ test("registers the Agent Browser tab type and body slot", () => {
 test("legacy per-load tabs are identified for cleanup and current tabs are kept", () => {
   const { plugin } = loadClientBundle(clientFile);
   const staleTabIds = plugin.__test.staleTabIds;
+  const openTabId = plugin.__test.openTabId;
   const tabs = [
     { id: "@local/dsh-sidebar-browser-control-abc123", kind: "agent-browser-abc123" },
     { id: "@local/dsh-sidebar-browser-control-def456", kind: "agent-browser-def456" },
@@ -322,6 +352,9 @@ test("legacy per-load tabs are identified for cleanup and current tabs are kept"
   );
   assert.deepEqual([...staleTabIds(undefined)], []);
   assert.deepEqual([...staleTabIds([{ kind: "agent-browser-old" }])], [], "entries without an id are ignored");
+  assert.equal(openTabId({ tabId: "current-shape" }), "current-shape", "DSH 0.3.0-rc.2 openTabs entries expose tabId");
+  assert.equal(openTabId({ id: "legacy-shape" }), "legacy-shape", "older DSH openTabs entries expose id");
+  assert.equal(openTabId({}), undefined);
 });
 
 test("apply closes legacy tabs left by older builds", () => {

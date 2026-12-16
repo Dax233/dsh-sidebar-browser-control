@@ -111,6 +111,20 @@ test("bridge: rejects a foreign browser origin", async () => {
   }
 });
 
+test("bridge: rejects the opaque null origin even with a valid token", async () => {
+  const bridge = makeBridge();
+  const port = await bridge.start();
+  try {
+    const response = await rawRequest(port, "/hello", {
+      headers: { authorization: `Bearer ${TOKEN}`, origin: "null" },
+    });
+    assert.equal(response.status, 403);
+    assert.equal(bridge.sticky.lastRejectedOrigin, "null");
+  } finally {
+    bridge.close();
+  }
+});
+
 test("bridge: allows the DSH renderer origin and echoes it in CORS", async () => {
   const bridge = makeBridge();
   const port = await bridge.start();

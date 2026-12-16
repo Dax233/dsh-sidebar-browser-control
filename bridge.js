@@ -19,7 +19,9 @@ import { timingSafeEqual } from "node:crypto";
 import { writeFileSync } from "node:fs";
 
 /** Origins allowed to call the bridge from a browser context. */
-const DEFAULT_ALLOWED_ORIGINS = ["dsh-app://app", "null"];
+// Desktop renderer origin only. Upstream also allowed the opaque "null" origin,
+// which made sandboxed iframes and file pages eligible callers.
+const DEFAULT_ALLOWED_ORIGINS = ["dsh-app://app"];
 
 function normalizeOrigin(origin) {
   const value = String(origin).trim();

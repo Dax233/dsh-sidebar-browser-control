@@ -32,7 +32,7 @@ window.__ModuleLoader__.load({
       const list = Array.isArray(tabs) ? tabs : [];
       const ids = [];
       for (const tab of list) {
-        const id = typeof tab?.id === "string" ? tab.id : typeof tab?.tabId === "string" ? tab.tabId : undefined;
+        const id = openTabId(tab);
         const kind = typeof tab?.kind === "string" ? tab.kind : undefined;
         if (id === undefined) continue;
         const legacyId = id !== current.id && id.startsWith(LEGACY_TAB_ID_PREFIX);
@@ -42,7 +42,44 @@ window.__ModuleLoader__.load({
       return ids;
     }
 
+    /** Tab id from DSH's current openTabs shape (tabId) or the pre-0.3 shape (id). */
+    function openTabId(tab) {
+      if (typeof tab?.tabId === "string") return tab.tabId;
+      if (typeof tab?.id === "string") return tab.id;
+      return undefined;
+    }
+
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+    /**
+     * Native mouse/key input sent to a <webview> focuses the host element.
+     * Remember the DSH renderer's focused control (typically the chat composer)
+     * and put focus back after the guest input has been dispatched, so the
+     * user's typing is not redirected into the browser page.
+     */
+    function rememberHostFocus() {
+      try {
+        const doc = globalThis.document;
+        const active = doc?.activeElement;
+        if (active === undefined || active === null || active === doc.body || active === doc.documentElement) return undefined;
+        return active;
+      } catch {
+        return undefined;
+      }
+    }
+
+    function restoreHostFocus(previous) {
+      try {
+        const doc = globalThis.document;
+        if (previous !== undefined && previous.isConnected !== false && typeof previous.focus === "function") {
+          if (doc.activeElement !== previous) previous.focus({ preventScroll: true });
+          return;
+        }
+        if (doc?.activeElement?.tagName === "WEBVIEW") doc.activeElement.blur?.();
+      } catch {
+        // Focus restoration is best-effort; it must never fail an input action.
+      }
+    }
 
     /**
      * Settle with `promise`, or reject with `new Error(message)` after `ms`.
@@ -1407,6 +1444,86 @@ window.__ModuleLoader__.load({
       /** Closes our right-sidebar tab (if any) and re-opens it; last-resort reset. */
       const resetPanel = typeof options.resetPanel === "function" ? options.resetPanel : undefined;
 
+      // ---------------------------------------------------------------------
+      // Automation state shown in the sidebar (blue frame + hand-off control).
+      // ---------------------------------------------------------------------
+      // A browser tool call is often followed by seconds of model latency before
+      // the next one. Keep the "agent is operating" frame through that gap.
+      const UI_GLOW_MS = options.uiGlowMs ?? 15000;
+      const TAKEOVER_ERROR = "用户已接管操作，Agent 浏览器自动化已暂停。请等待用户点击“归还给 Agent”。";
+      let userTakeover = false;
+      let activeAgentCommands = 0;
+      let agentGlowUntil = 0;
+      let uiTimer;
+      let uiState = { agentActive: false, userTakeover: false };
+      const uiListeners = new Set();
+
+      function refreshUi() {
+        const active = !userTakeover && (activeAgentCommands > 0 || Date.now() < agentGlowUntil);
+        if (uiState.agentActive === active && uiState.userTakeover === userTakeover) return;
+        uiState = { agentActive: active, userTakeover };
+        for (const listener of [...uiListeners]) {
+          try {
+            listener();
+          } catch {
+            // A broken view subscriber must not break browser automation.
+          }
+        }
+      }
+
+      function armUiTimer() {
+        if (uiTimer !== undefined) {
+          clearTimeout(uiTimer);
+          uiTimer = undefined;
+        }
+        if (userTakeover || activeAgentCommands > 0) return;
+        const remaining = agentGlowUntil - Date.now();
+        if (remaining > 0) {
+          uiTimer = setTimeout(() => {
+            uiTimer = undefined;
+            refreshUi();
+            // This timeout is the only idle wakeup; refreshUi is idempotent.
+          }, remaining);
+        }
+      }
+
+      function beginAgentCommand() {
+        if (uiTimer !== undefined) {
+          clearTimeout(uiTimer);
+          uiTimer = undefined;
+        }
+        activeAgentCommands += 1;
+        agentGlowUntil = Date.now() + UI_GLOW_MS;
+        refreshUi();
+      }
+
+      function endAgentCommand() {
+        activeAgentCommands = Math.max(0, activeAgentCommands - 1);
+        refreshUi();
+        armUiTimer();
+      }
+
+      function takeOverForUser() {
+        if (userTakeover) return;
+        userTakeover = true;
+        refreshUi();
+        armUiTimer();
+      }
+
+      function returnControlToAgent() {
+        if (!userTakeover) return;
+        userTakeover = false;
+        refreshUi();
+        armUiTimer();
+      }
+
+      function subscribeUi(listener) {
+        uiListeners.add(listener);
+        return () => {
+          uiListeners.delete(listener);
+        };
+      }
+
       let webview;
       let lease;
       let ready = false;
@@ -2569,6 +2686,9 @@ window.__ModuleLoader__.load({
 
       async function handle(command) {
         const type = String(command?.type ?? "");
+        if (userTakeover && type !== "status") {
+          return { ok: false, error: TAKEOVER_ERROR, userTakeover: true };
+        }
         switch (type) {
           case "status":
             return { ok: true, ...status() };
@@ -2678,11 +2798,16 @@ window.__ModuleLoader__.load({
             }
             await current.executeJavaScript(cursorMoveJs(Math.round(x), Math.round(y)));
             await sleepImpl(180);
-            current.focus();
+            // Do NOT call current.focus(): in the DSH renderer that focuses the
+            // host <webview> element and steals keyboard focus from the chat
+            // composer. sendInputEvent targets the guest webContents directly.
+            if (userTakeover) return { ok: false, error: TAKEOVER_ERROR, userTakeover: true };
             const navigationBaseline = navigationCount;
             const beforeUrl = readUrl();
+            const hostFocus = rememberHostFocus();
             current.sendInputEvent({ type: "mouseDown", x, y, button: "left", clickCount: 1 });
             current.sendInputEvent({ type: "mouseUp", x, y, button: "left", clickCount: 1 });
+            restoreHostFocus(hostFocus);
             await current.executeJavaScript(cursorRippleJs(Math.round(x), Math.round(y)));
             const eventNavigated =
               navigationWaitMs > 0 ? await waitForNavigation(navigationWaitMs) : navigationCount > navigationBaseline;
@@ -2700,6 +2825,8 @@ window.__ModuleLoader__.load({
               contentSource = "navigation";
               await replayTheme(current);
             }
+            // Navigation (or the await above) can focus the guest element again.
+            restoreHostFocus(hostFocus);
             return {
               ok: true,
               x,
@@ -2722,7 +2849,8 @@ window.__ModuleLoader__.load({
               if (!focus || focus.ok !== true) throw new Error(focus?.error ?? "element ref not found; take a new snapshot");
               await sleepImpl(60);
             }
-            current.focus();
+            if (userTakeover) return { ok: false, error: TAKEOVER_ERROR, userTakeover: true };
+            const hostFocus = rememberHostFocus();
             let typeMethod;
             if (typeof current.insertText === "function") {
               // insertText commits through the real editing pipeline, which is
@@ -2737,6 +2865,7 @@ window.__ModuleLoader__.load({
               }
               typeMethod = "char-events";
             }
+            restoreHostFocus(hostFocus);
             await sleepImpl(80);
             const editable = await current.executeJavaScript(editableJs());
             if (editable?.editable !== true) {
@@ -2744,6 +2873,7 @@ window.__ModuleLoader__.load({
             }
             const settle = await settlePage(current);
             const info = await pageInfo();
+            restoreHostFocus(hostFocus);
             return {
               ok: true,
               typed: text,
@@ -2760,7 +2890,8 @@ window.__ModuleLoader__.load({
             const key = String(command.key ?? "");
             if (key === "") throw new Error("key is required");
             const beforeUrl = readUrl();
-            current.focus();
+            if (userTakeover) return { ok: false, error: TAKEOVER_ERROR, userTakeover: true };
+            const hostFocus = rememberHostFocus();
             current.sendInputEvent({ type: "keyDown", keyCode: key });
             if (key === "Enter") {
               // Enter's default action (implicit form submission) is a keypress;
@@ -2768,6 +2899,7 @@ window.__ModuleLoader__.load({
               current.sendInputEvent({ type: "char", keyCode: key });
             }
             current.sendInputEvent({ type: "keyUp", keyCode: key });
+            restoreHostFocus(hostFocus);
             let submit;
             if (key === "Enter") {
               await sleepImpl(200);
@@ -2790,6 +2922,7 @@ window.__ModuleLoader__.load({
               lastNavigation = { url: info.url, title: info.title };
               await replayTheme(current);
             }
+            restoreHostFocus(hostFocus);
             return {
               ok: true,
               key,
@@ -3268,6 +3401,7 @@ window.__ModuleLoader__.load({
         return {
           ready,
           hasWebview: webview !== undefined,
+          userTakeover,
           url,
           title: lastSnapshot?.title ?? lastNavigation.title ?? "",
           viewport:
@@ -3299,7 +3433,21 @@ window.__ModuleLoader__.load({
         };
       }
 
-      return { mount, ensureMounted, unmount, waitReady, handle, status, _internals: { get webview() { return webview; } } };
+      return {
+        mount,
+        ensureMounted,
+        unmount,
+        waitReady,
+        handle,
+        status,
+        beginAgentCommand,
+        endAgentCommand,
+        takeOverForUser,
+        returnControlToAgent,
+        subscribeUi,
+        getUiState: () => uiState,
+        _internals: { get webview() { return webview; } },
+      };
     }
 
     // ---------------------------------------------------------------------
@@ -3308,21 +3456,172 @@ window.__ModuleLoader__.load({
 
     let activeController;
 
+    const AGENT_BROWSER_UI_CSS = `
+      .dsh-agent-browser-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        height: 28px;
+        padding: 0 12px;
+        border-radius: 999px;
+        border: 1px solid rgba(255, 255, 255, 0.26);
+        color: #fff;
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        line-height: 1;
+        cursor: pointer;
+        white-space: nowrap;
+        box-shadow: 0 2px 10px rgba(15, 23, 42, 0.22);
+        transition: transform 0.16s ease, filter 0.16s ease, box-shadow 0.2s ease, background 0.2s ease;
+        -webkit-font-smoothing: antialiased;
+      }
+      .dsh-agent-browser-toggle:hover {
+        transform: translateY(-1px);
+        filter: brightness(1.08);
+      }
+      .dsh-agent-browser-toggle:active {
+        transform: translateY(0) scale(0.97);
+      }
+      .dsh-agent-browser-toggle:focus-visible {
+        outline: 2px solid #fff;
+        outline-offset: 2px;
+      }
+      .dsh-agent-browser-toggle[data-state="agent"] {
+        background: linear-gradient(135deg, #2563eb, #4338ca);
+        box-shadow: 0 3px 14px rgba(37, 99, 235, 0.42);
+      }
+      .dsh-agent-browser-toggle[data-state="user"] {
+        background: linear-gradient(135deg, #d97706, #b45309);
+        box-shadow: 0 3px 14px rgba(217, 119, 6, 0.36);
+      }
+      .dsh-agent-browser-toggle[data-state="idle"] {
+        background: rgba(15, 23, 42, 0.84);
+      }
+      .dsh-agent-browser-dot {
+        flex: none;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #94a3b8;
+      }
+      .dsh-agent-browser-toggle[data-state="agent"] .dsh-agent-browser-dot {
+        background: #bfdbfe;
+        animation: dsh-agent-browser-pulse 1.6s ease-in-out infinite;
+      }
+      .dsh-agent-browser-toggle[data-state="user"] .dsh-agent-browser-dot {
+        background: #fde68a;
+        box-shadow: 0 0 0 3px rgba(253, 230, 138, 0.2);
+      }
+      .dsh-agent-browser-hint {
+        font-size: 11px;
+        font-weight: 500;
+        opacity: 0.82;
+      }
+      @keyframes dsh-agent-browser-pulse {
+        0%, 100% { box-shadow: 0 0 0 3px rgba(191, 219, 254, 0.25); }
+        50% { box-shadow: 0 0 0 6px rgba(191, 219, 254, 0); }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .dsh-agent-browser-toggle { transition: none; }
+        .dsh-agent-browser-toggle .dsh-agent-browser-dot { animation: none !important; }
+      }
+    `;
+
     function AgentBrowserBody() {
       const containerRef = React.useRef(null);
+      const controller = activeController;
+      const [ui, setUi] = React.useState(() =>
+        controller !== undefined && typeof controller.getUiState === "function"
+          ? controller.getUiState()
+          : { agentActive: false, userTakeover: false },
+      );
       React.useEffect(() => {
-        const controller = activeController;
+        if (controller === undefined || typeof controller.subscribeUi !== "function") return undefined;
+        const update = () => setUi(controller.getUiState());
+        update();
+        return controller.subscribeUi(update);
+      }, [controller]);
+      React.useEffect(() => {
         const container = containerRef.current;
         if (controller === undefined || container === null) return undefined;
         controller.ensureMounted(container).catch((error) => {
           void postDiag("panel", { phase: "body-mount-failed", error: String(error && error.message ? error.message : error) });
         });
         return () => controller.unmount();
-      }, []);
-      return h("div", {
-        ref: containerRef,
-        style: { width: "100%", height: "100%", display: "flex", background: "#0b0d12" },
-      });
+      }, [controller]);
+      const mode = ui.userTakeover ? "user" : ui.agentActive ? "agent" : "idle";
+      const modeLabel = mode === "user" ? "用户接管中" : mode === "agent" ? "Agent 操作中" : "用户接管操作";
+      const modeHint = mode === "user" ? "· 归还给 Agent" : mode === "agent" ? "· 点击接管" : null;
+      return h(
+        "div",
+        {
+          style: {
+            position: "relative",
+            width: "100%",
+            height: "100%",
+            display: "flex",
+            background: "#0b0d12",
+          },
+        },
+        h("style", null, AGENT_BROWSER_UI_CSS),
+        h("div", {
+          ref: containerRef,
+          style: { width: "100%", height: "100%", display: "flex", minHeight: 0, minWidth: 0 },
+        }),
+        ui.agentActive || ui.userTakeover
+          ? h("div", {
+              "aria-hidden": "true",
+              "data-agent-browser-frame": mode === "user" ? "user" : "agent",
+              style: {
+                position: "absolute",
+                top: 0,
+                right: 0,
+                bottom: 0,
+                left: 0,
+                border: "2px solid " + (ui.userTakeover ? "#f59e0b" : "#2563eb"),
+                borderRadius: "2px",
+                boxSizing: "border-box",
+                pointerEvents: "none",
+                zIndex: 2147482999,
+              },
+            })
+          : null,
+        h(
+          "div",
+          {
+            style: {
+              position: "absolute",
+              top: "8px",
+              right: "8px",
+              zIndex: 2147483000,
+            },
+          },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "dsh-agent-browser-toggle",
+              "data-state": mode,
+              "data-agent-browser-takeover": ui.userTakeover ? "return" : "take",
+              "aria-pressed": ui.userTakeover,
+              title:
+                mode === "user"
+                  ? "把控制权交还给 Agent，继续自动操作"
+                  : mode === "agent"
+                    ? "立即暂停 Agent 的自动操作，由你接管右侧页面"
+                    : "由你接管右侧页面的操作",
+              onClick: () => {
+                if (ui.userTakeover) controller.returnControlToAgent();
+                else controller.takeOverForUser();
+              },
+            },
+            h("span", { className: "dsh-agent-browser-dot", "aria-hidden": "true" }),
+            h("span", { "aria-live": "polite" }, modeLabel),
+            modeHint === null ? null : h("span", { className: "dsh-agent-browser-hint" }, modeHint),
+          ),
+        ),
+      );
     }
 
     /** Bearer auth is deliberately a header, never a query parameter: URLs are
@@ -3360,10 +3659,13 @@ window.__ModuleLoader__.load({
     async function runCommandGuarded(controller, cmd, timeoutMs) {
       const deadline = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 45_000;
       const timeoutMessage = `client command timed out after ${deadline}ms — the Agent Browser panel may be wedged; the bridge loop stays alive, retry action=status, or action=close then action=open`;
+      controller.beginAgentCommand?.();
       try {
         return await withTimeout(controller.handle(cmd), deadline, timeoutMessage);
       } catch (error) {
         return { ok: false, error: String(error && error.message ? error.message : error) };
+      } finally {
+        controller.endAgentCommand?.();
       }
     }
 
@@ -3490,7 +3792,9 @@ window.__ModuleLoader__.load({
                 const snapshot =
                   openTabs !== undefined && typeof openTabs.getSnapshot === "function" ? openTabs.getSnapshot() : undefined;
                 for (const tab of Array.isArray(snapshot) ? snapshot : []) {
-                  const id = typeof tab?.id === "string" ? tab.id : undefined;
+                  // DSH 0.3.0-rc.2's sidebarRight.openTabs exposes each entry as
+                  // SidebarRightOpenTab {sessionId, tabId, kind, contentId}.
+                  const id = openTabId(tab);
                   if (id === undefined) continue;
                   if (tab.kind !== TAB_KIND && id !== TAB_ID) continue;
                   try {
@@ -3511,14 +3815,11 @@ window.__ModuleLoader__.load({
               return closed;
             },
             ensurePanel: () => {
-              // A collapsed right sidebar can accept openTab without mounting the
-              // body; expand it first so the webview actually becomes ready.
+              // sidebarRight.openTab both expands a collapsed column and selects
+              // the tab in DSH 0.3.0-rc.2. Do not call layout.openRightbar here:
+              // in this version it only reports presentation and does not move
+              // the sidebar's expanded state, so it can desynchronise the frame.
               const info = { hasLayout: typeof ctx.layout?.openRightbar === "function", hasOpenTab: typeof ctx.sidebarRight?.openTab === "function" };
-              try {
-                ctx.layout?.openRightbar?.(true, false);
-              } catch (error) {
-                info.layoutError = String(error && error.message ? error.message : error);
-              }
               try {
                 // revealIfOpened activates the existing tab: a body that mounts
                 // while the tab is not selected can leave the guest unattached
@@ -3612,6 +3913,7 @@ window.__ModuleLoader__.load({
         describeLoadError,
         loadFailureLine,
         staleTabIds,
+        openTabId,
         rewriteColorSchemeQuery,
         injectBaseHref,
         clampRect,
@@ -3626,4 +3928,3 @@ window.__ModuleLoader__.load({
     };
   },
 });
-
